@@ -1,11 +1,13 @@
-﻿python : Python was not found; run without arguments to install 
-from the Microsoft Store, or disable this shortcut from Settings 
-> Apps > Advanced app settings > App execution aliases.
-At line:1 char:1
-+ python -m unittest discover -s scripts -v 2>&1 | Out-File 
--Encoding u ...
-+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : NotSpecified: (Python was not ...cu 
-   tion aliases.:String) [], RemoteException
-    + FullyQualifiedErrorId : NativeCommandError
- 
+test_empty (test_collect.CollectorTest.test_empty) ... ok
+test_grype (test_collect.CollectorTest.test_grype) ... ok
+test_invalid (test_collect.CollectorTest.test_invalid) ... ok
+test_overlap (test_collect.CollectorTest.test_overlap) ... ok
+test_sarif (test_collect.CollectorTest.test_sarif) ... ok
+test_time (test_collect.CollectorTest.test_time) ... ok
+test_trivy (test_collect.CollectorTest.test_trivy) ... ok
+test_zap (test_collect.CollectorTest.test_zap) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK
