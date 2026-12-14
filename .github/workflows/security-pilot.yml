@@ -1,0 +1,143 @@
+name: Security pilot - Trivy and Grype
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    name: Pilot - ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: uptime-kuma
+            repo: Rozafa794/uptime-kuma
+            sha: 43ee942d84296e34a64399821987b7abe77d9356
+            dockerfile: docker/dockerfile
+            target: release
+          - project: changedetection
+            repo: Rozafa794/changedetection.io
+            sha: 51353b066014ac27e7c05bbc5abdba88c27cde66
+            dockerfile: Dockerfile
+            target: ''
+    env:
+      PROJECT: ${{ matrix.project }}
+      SOURCE_REPO: ${{ matrix.repo }}
+      SOURCE_SHA: ${{ matrix.sha }}
+      DOCKERFILE: ${{ matrix.dockerfile }}
+      TARGET: ${{ matrix.target }}
+      TRIVY_IMAGE: 'aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36'
+      GRYPE_IMAGE: 'anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c'
+    steps:
+      - name: Fetch fixed pilot source
+        run: |
+          set -euo pipefail
+          git init source
+          git -C source remote add origin "https://github.com/$SOURCE_REPO.git"
+          git -C source fetch --depth 1 origin "$SOURCE_SHA"
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p work summary
+      - name: Build and export exact image
+        run: |
+          set -euo pipefail
+          args=(--platform linux/amd64 --load -f "$DOCKERFILE" -t benchmark:local)
+          if [[ -n "$TARGET" ]]; then args+=(--target "$TARGET"); fi
+          start=$(date +%s)
+          (cd source && docker buildx build "${args[@]}" .)
+          echo "$(( $(date +%s) - start ))" > work/build-seconds.txt
+          docker image inspect benchmark:local --format '{{.Id}}' > work/image-id.txt
+          docker save -o work/image.tar benchmark:local
+      - name: Trivy cold scan
+        id: trivy
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          [[ "$TRIVY_IMAGE" == *@sha256:* ]]
+          start=$(date +%s)
+          set +e
+          docker run --rm -v "$PWD/work:/work" "$TRIVY_IMAGE" image --input /work/image.tar --timeout 20m --scanners vuln --format json --output /work/trivy.json
+          code=$?
+          set -e
+          echo "$(( $(date +%s) - start ))" > work/trivy-seconds.txt
+          echo "$code" > work/trivy-exit.txt
+          exit "$code"
+      - name: Grype cold scan
+        id: grype
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          [[ "$GRYPE_IMAGE" == *@sha256:* ]]
+          start=$(date +%s)
+          set +e
+          docker run --rm -v "$PWD/work:/work" "$GRYPE_IMAGE" docker-archive:/work/image.tar -o json > work/grype.json
+          code=$?
+          set -e
+          echo "$(( $(date +%s) - start ))" > work/grype-seconds.txt
+          echo "$code" > work/grype-exit.txt
+          exit "$code"
+      - name: Generate aggregate pilot report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          from collections import Counter
+          p = Path('work')
+          out = Path('summary'); out.mkdir(exist_ok=True)
+          def read(name):
+              f = p / name
+              return f.read_text().strip() if f.exists() else None
+          report = {'project': os.environ['PROJECT'], 'source_commit': os.environ['SOURCE_SHA'],
+                    'image_id': read('image-id.txt'), 'build_seconds': read('build-seconds.txt'),
+                    'condition': 'fresh runner; scanner pull and database initialization included in wall time',
+                    'scanners': {}}
+          sets = {}
+          for tool in ('trivy', 'grype'):
+              row = {'image': os.environ[tool.upper() + '_IMAGE'], 'seconds': read(tool + '-seconds.txt'),
+                     'exit_code': read(tool + '-exit.txt')}
+              report['scanners'][tool] = row
+              if row['exit_code'] != '0':
+                  continue
+              try:
+                  d = json.loads((p / (tool + '.json')).read_text())
+                  if tool == 'trivy':
+                      findings = [v for r in d['Results'] for v in (r.get('Vulnerabilities') or [])]
+                      ids = [v.get('VulnerabilityID', '') for v in findings]
+                      severities = [v.get('Severity', 'UNKNOWN').upper() for v in findings]
+                  else:
+                      findings = [m['vulnerability'] for m in d['matches']]
+                      ids = [v.get('id', '') for v in findings]
+                      severities = [v.get('severity', 'UNKNOWN').upper() for v in findings]
+                  sets[tool] = {i for i in ids if re.fullmatch(r'CVE-\d{4}-\d{4,}', i)}
+                  row.update(findings=len(findings), severity=dict(Counter(severities)), unique_cves=len(sets[tool]))
+              except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                  row['report_error'] = 'Missing or invalid scanner report'
+          if len(sets) == 2:
+              t, g = sets['trivy'], sets['grype']; u = t | g
+              report['overlap'] = {'common': len(t & g), 'only_trivy': len(t-g), 'only_grype': len(g-t),
+                                   'union': len(u), 'jaccard': len(t & g)/len(u) if u else None}
+          text = json.dumps(report, indent=2)
+          (out / 'pilot-summary.json').write_text(text + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('### Pilot summary\n```json\n' + text + '\n```\n')
+          if len(sets) != 2:
+              raise SystemExit('Both valid scanner reports are required')
+          PY
+      - name: Upload aggregate report only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pilot-${{ matrix.project }}-summary
+          path: summary/pilot-summary.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Check scan outcome
+        if: always()
+        env:
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          GRYPE_OUTCOME: ${{ steps.grype.outcome }}
+        run: |
+          test "$TRIVY_OUTCOME" = success && test "$GRYPE_OUTCOME" = success
