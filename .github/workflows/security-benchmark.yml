@@ -1,0 +1,170 @@
+# PROTOTYPE: review, configure immutable references, and test on your own fork.
+name: Security benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [baseline, security]
+        default: security
+      condition:
+        type: choice
+        options: [cold, cached]
+        default: cold
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test application
+        run: bash .benchmark/build-test.sh
+      - name: Build image
+        env:
+          DOCKERFILE: ${{ vars.BENCHMARK_DOCKERFILE }}
+        run: docker build -f "${DOCKERFILE:-Dockerfile}" -t benchmark:local .
+      - name: Export image
+        if: inputs.mode == 'security'
+        run: docker save benchmark:local -o image.tar
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'security'
+        with:
+          name: benchmark-image
+          path: image.tar
+  container-scan:
+    if: inputs.mode == 'security'
+    needs: baseline
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [trivy, grype]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-image
+      - name: Scan exact image archive
+        id: scan
+        continue-on-error: true
+        env:
+          TOOL: ${{ matrix.tool }}
+          TRIVY_IMAGE: ${{ vars.TRIVY_IMAGE }}
+          GRYPE_IMAGE: ${{ vars.GRYPE_IMAGE }}
+          CONDITION: ${{ inputs.condition }}
+        run: |
+          set -eu
+          # Pilot supports cold only; implement and validate fixed DB snapshot/cache before cached runs.
+          test "$CONDITION" = cold
+          if [ "$TOOL" = trivy ]; then
+            [[ "$TRIVY_IMAGE" == *@sha256:* ]]
+            docker run --rm -v "$PWD:/work" "$TRIVY_IMAGE" image --scanners vuln --input /work/image.tar --format json --output /work/trivy.json
+          else
+            [[ "$GRYPE_IMAGE" == *@sha256:* ]]
+            docker run --rm -v "$PWD:/work" "$GRYPE_IMAGE" docker-archive:/work/image.tar -o json > grype.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.tool }}-report
+          path: ${{ matrix.tool }}.json
+          if-no-files-found: warn
+      - name: Check scan outcome
+        if: steps.scan.outcome == 'failure'
+        run: exit 1
+  semgrep:
+    if: inputs.mode == 'security'
+    needs: baseline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan source
+        id: scan
+        continue-on-error: true
+        env:
+          SEMGREP_IMAGE: ${{ vars.SEMGREP_IMAGE }}
+        run: |
+          [[ "$SEMGREP_IMAGE" == *@sha256:* ]]
+          docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" semgrep scan --config .benchmark/semgrep-rules --sarif --output /src/semgrep.sarif .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-report
+          path: semgrep.sarif
+      - if: steps.scan.outcome == 'failure'
+        run: exit 1
+  codeql:
+    if: inputs.mode == 'security' && vars.ENABLE_CODEQL == 'true'
+    needs: baseline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ vars.CODEQL_LANGUAGE }}
+          build-mode: ${{ vars.CODEQL_BUILD_MODE }}
+      - if: vars.CODEQL_BUILD_MODE == 'manual'
+        run: bash .benchmark/build-test.sh
+      - if: vars.CODEQL_BUILD_MODE == 'autobuild'
+        uses: github/codeql-action/autobuild@v4
+      - uses: github/codeql-action/analyze@v4
+        id: scan
+        continue-on-error: true
+        with:
+          upload: never
+          output: codeql-reports
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codeql-report
+          path: codeql-reports/*.sarif
+      - if: steps.scan.outcome == 'failure'
+        run: exit 1
+  zap:
+    if: inputs.mode == 'security' && vars.ENABLE_ZAP == 'true'
+    needs: baseline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-image
+      - name: Start local application
+        env:
+          APP_PORT: ${{ vars.APP_PORT }}
+        run: |
+          set -eu
+          [[ "$APP_PORT" =~ ^[0-9]+$ ]]
+          docker load -i image.tar
+          docker run -d --name benchmark-app -p "127.0.0.1:18080:$APP_PORT" benchmark:local
+          for i in {1..60}; do
+            if curl -fsS http://127.0.0.1:18080/ >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          docker logs benchmark-app
+          exit 1
+      - name: Passive baseline scan of local container
+        id: scan
+        continue-on-error: true
+        env:
+          ZAP_IMAGE: ${{ vars.ZAP_IMAGE }}
+        run: |
+          [[ "$ZAP_IMAGE" == *@sha256:* ]]
+          mkdir zap-reports
+          chmod 777 zap-reports
+          docker run --rm --network host -v "$PWD/zap-reports:/zap/wrk:rw" "$ZAP_IMAGE" zap-baseline.py -t http://127.0.0.1:18080/ -J zap.json -I
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-report
+          path: zap-reports/zap.json
+      - name: Stop app
+        if: always()
+        run: docker rm -f benchmark-app || true
+      - if: steps.scan.outcome == 'failure'
+        run: exit 1
